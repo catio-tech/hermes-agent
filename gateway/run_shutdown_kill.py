@@ -29,7 +29,7 @@ def cancel_pending_restart(runner) -> None:
 
 def kill_background_processes(phase: str, restart: bool) -> None:
     from tools.process_registry import process_registry
-    from tools.process_registry_ownership import survives_host_restart
+    from terminal_backends.process_registry_ownership import survives_host_restart
 
     killed = process_registry.kill_all(source="gateway_restart" if restart else "gateway_shutdown")
     if killed:
