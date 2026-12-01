@@ -20,7 +20,7 @@ from tests.tools.test_checkpoint_undelivered import _entries, finish_armed
 def boot(tmp_path, monkeypatch):
     """Each call is a fresh gateway boot: a new registry recovers the checkpoint, a runner runs its watchers."""
     import gateway.run as gateway_run
-    from tools import process_registry as pr
+    from terminal_backends import process_registry as pr
     monkeypatch.setattr(pr, "_checkpoint_path", lambda: tmp_path / "processes.json")
     monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
     real_sleep = asyncio.sleep
@@ -44,7 +44,7 @@ def boot(tmp_path, monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.platforms("linux", "macos")
 async def test_undelivered_completion_is_replayed_exactly_once(boot, tmp_path):
-    from tools.process_registry import ProcessRegistry
+    from terminal_backends.process_registry import ProcessRegistry
     done = finish_armed(ProcessRegistry(), tmp_path)  # exited while the old gateway was going down
 
     runner, tasks = await boot()
@@ -63,7 +63,7 @@ async def test_undelivered_completion_is_replayed_exactly_once(boot, tmp_path):
 @pytest.mark.asyncio
 @pytest.mark.platforms("linux", "macos")
 async def test_refused_wake_cancelled_by_restart_is_kept_for_the_next_boot(boot, tmp_path):
-    from tools.process_registry import ProcessRegistry
+    from terminal_backends.process_registry import ProcessRegistry
     done = finish_armed(ProcessRegistry(), tmp_path)
 
     runner, [task] = await boot(delivered=False)  # draining gateway refuses; its stop cancels the watcher
@@ -84,7 +84,7 @@ async def test_refused_wake_cancelled_by_restart_is_kept_for_the_next_boot(boot,
 async def test_drain_refusals_spend_no_retries_and_never_ack(boot, tmp_path):
     """A restart's after-turn wait refuses every injection (runtime_draining) for up to 30 min: the
     watcher must not use up its retries, fall back to the plain notice and ack the wake away."""
-    from tools.process_registry import ProcessRegistry
+    from terminal_backends.process_registry import ProcessRegistry
     done = finish_armed(ProcessRegistry(), tmp_path)
 
     runner, [task] = await boot(delivered=False)
@@ -102,7 +102,7 @@ async def test_drain_refusals_spend_no_retries_and_never_ack(boot, tmp_path):
 @pytest.mark.asyncio
 @pytest.mark.platforms("linux", "macos")
 async def test_a_watcher_that_raises_keeps_the_wake_and_says_so(boot, tmp_path, caplog):
-    from tools.process_registry import ProcessRegistry
+    from terminal_backends.process_registry import ProcessRegistry
     done = finish_armed(ProcessRegistry(), tmp_path)
 
     runner, [task] = await boot()
@@ -120,7 +120,7 @@ async def test_replay_of_a_wake_admitted_before_the_restart_is_deduplicated(boot
     The replay carries the same producer identity, so session-admission lost-ACK takes it as
     delivered: no second injection, and the wake is acked."""
     import gateway.session_automation as automation
-    from tools.process_registry import ProcessRegistry
+    from terminal_backends.process_registry import ProcessRegistry
     done = finish_armed(ProcessRegistry(), tmp_path)
     admitted: set = set()
     monkeypatch.setattr(automation, "completion_admission", lambda runner, evt: (
@@ -168,7 +168,7 @@ def _job_outlives_its_gateway_and_exits(tmp_path, home):
     env.update(HERMES_HOME=str(home), PYTHONPATH=str(root))
     spawner = textwrap.dedent(f"""
         import json, os, pathlib
-        import tools.process_registry as pr
+        import terminal_backends.process_registry as pr
         pr._checkpoint_path = lambda: pathlib.Path({str(tmp_path / "processes.json")!r})
         pr._is_supervised_gateway_process = lambda: True
         pr._systemd_run_user_scope_available = lambda: True
