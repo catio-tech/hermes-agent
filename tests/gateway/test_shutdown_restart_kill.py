@@ -18,8 +18,8 @@ def sweep_sources(monkeypatch):
     monkeypatch.setattr(pr.process_registry, "kill_all", lambda task_id=None, **kw: sources.append(kw["source"]) or 0)
     monkeypatch.setattr("cron.scheduler.mark_running_jobs_interrupted", lambda *a, **k: [])
     monkeypatch.setattr("agent.subagents.background.interrupt_all", lambda *a, **k: 0)
-    monkeypatch.setattr("tools.terminal_tool_lifecycle.cleanup_all_environments", lambda: None)
-    monkeypatch.setattr("tools.browser_session_lifecycle.cleanup_all_browsers", lambda: None)
+    monkeypatch.setattr("terminal_backends.lifecycle.cleanup_all_environments", lambda: None)
+    monkeypatch.setattr("browser.session_lifecycle.cleanup_all_browsers", lambda: None)
     return sources
 
 

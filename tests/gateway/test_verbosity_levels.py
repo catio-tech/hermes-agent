@@ -250,7 +250,7 @@ def test_clarify_reaches_send_clarify_at_every_level(monkeypatch, tmp_path, leve
     """Clarify never rides a display gate: no progress bubble for it, and the card goes to
     ``send_clarify`` whatever the level."""
     from gateway.platforms.base import SendResult
-    from tools import clarify_gateway as cm
+    from approval import clarify_gateway as cm
     captured: list[str] = []
     runner = _turn_runner_at(monkeypatch, tmp_path, level, captured)
     runner.progress_callback("tool.started", "clarify", "Pick?", {"question": "Pick?"})

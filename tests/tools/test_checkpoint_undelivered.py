@@ -15,7 +15,7 @@ import pytest
 
 @pytest.fixture
 def checkpoint(tmp_path, monkeypatch):
-    from tools import process_registry as pr
+    from terminal_backends import process_registry as pr
     path = tmp_path / "processes.json"
     monkeypatch.setattr(pr, "_checkpoint_path", lambda: path)
     return path
