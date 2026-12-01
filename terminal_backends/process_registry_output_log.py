@@ -36,7 +36,7 @@ def background_output_log(session_id: str, *, use_pty: bool) -> Optional[Path]:
     worker, and a supervised gateway's non-PTY spawn that gets its own systemd scope (the job
     outlives a restart; its PTY master could not). None otherwise: the pipe/PTY readers apply."""
     from agent.runtime_session_store import is_worker_process
-    from tools.process_registry import _IS_LINUX, _is_supervised_gateway_process, _systemd_run_user_scope_available
+    from terminal_backends.process_registry import _IS_LINUX, _is_supervised_gateway_process, _systemd_run_user_scope_available
     if not is_worker_process() and (use_pty or not (
             _IS_LINUX and _is_supervised_gateway_process() and _systemd_run_user_scope_available())):
         return None

@@ -18,7 +18,7 @@ def refused_by_shutdown(runner) -> bool:
 
 
 async def run_watcher_with_ack(runner, watcher: dict) -> None:
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
     session_id = watcher["session_id"]
     async with runner._completion_event_scope(watcher):
         try:

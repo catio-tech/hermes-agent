@@ -37,7 +37,7 @@ def finish_armed(registry, tmp_path, command="sleep 1; echo out; exit 3", **arm)
 
 @pytest.mark.platforms("linux", "macos")
 def test_finished_wake_persists_restores_once_and_ack_drops_it(checkpoint, tmp_path):
-    from tools.process_registry import ProcessRegistry
+    from terminal_backends.process_registry import ProcessRegistry
     producer = ProcessRegistry()
     done = finish_armed(producer, tmp_path)
     [entry] = _entries(checkpoint)
@@ -65,7 +65,7 @@ def test_finished_wake_persists_restores_once_and_ack_drops_it(checkpoint, tmp_p
 @pytest.mark.platforms("linux", "macos")
 def test_another_writer_keeps_an_unacked_wake(checkpoint, tmp_path):
     """A worker or a second interpreter rewriting the file from its own table must not drop it."""
-    from tools.process_registry import ProcessRegistry
+    from terminal_backends.process_registry import ProcessRegistry
     done = finish_armed(ProcessRegistry(), tmp_path)
     ProcessRegistry()._write_checkpoint()
     assert [e["session_id"] for e in _entries(checkpoint)] == [done.id]
@@ -74,7 +74,7 @@ def test_another_writer_keeps_an_unacked_wake(checkpoint, tmp_path):
 @pytest.mark.platforms("linux", "macos")
 @pytest.mark.parametrize("case", ["final_stop_kill", "consumed", "no_watcher", "not_notify"])
 def test_completions_without_a_pending_wake_are_not_persisted(checkpoint, tmp_path, case):
-    from tools.process_registry import ProcessRegistry
+    from terminal_backends.process_registry import ProcessRegistry
     registry = ProcessRegistry()
     if case == "final_stop_kill":
         session = registry.spawn_local("sleep 60", cwd=str(tmp_path))
@@ -90,17 +90,17 @@ def test_completions_without_a_pending_wake_are_not_persisted(checkpoint, tmp_pa
 
 
 def test_boot_with_no_pending_wake_is_silent(checkpoint, caplog):
-    from tools.process_registry import ProcessRegistry
+    from terminal_backends.process_registry import ProcessRegistry
     checkpoint.write_text("[]")
     registry = ProcessRegistry()
-    with caplog.at_level(logging.INFO, logger="tools.process_registry"):
+    with caplog.at_level(logging.INFO, logger="terminal_backends.process_registry"):
         assert registry.recover_from_checkpoint() == 0
     assert registry.pending_watchers == [] and registry._finished == {}
     assert not [r for r in caplog.records if "Replaying" in r.getMessage()]
 
 
 def test_stale_wake_is_not_replayed(checkpoint):
-    from tools.process_registry import ProcessRegistry
+    from terminal_backends.process_registry import ProcessRegistry
     old = time.time() - 49 * 3600
     checkpoint.write_text(json.dumps([{
         "session_id": "proc_old", "command": "x", "exited": True, "exited_at": old, "started_at": old,
@@ -114,7 +114,7 @@ def test_stale_wake_is_not_replayed(checkpoint):
 @pytest.mark.parametrize("read", ["wait", "read_log"])
 def test_reading_the_result_drops_the_persisted_wake(checkpoint, tmp_path, read):
     """The agent consumed the result itself: a restart before the watcher's next tick must not replay it."""
-    from tools.process_registry import ProcessRegistry
+    from terminal_backends.process_registry import ProcessRegistry
     registry = ProcessRegistry()
     done = finish_armed(registry, tmp_path)
     assert [e["session_id"] for e in _entries(checkpoint)] == [done.id]

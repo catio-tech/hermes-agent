@@ -89,7 +89,7 @@ def test_restart_safe_job_output_and_exit_outlive_the_gateway(tmp_path):
     command = "sleep 2; echo FIRST_$((40+2)); sleep 1; echo SECOND_$((6*7)); (exit 7)"
     spawner = textwrap.dedent(f"""
         import json, os
-        import tools.process_registry as pr
+        import terminal_backends.process_registry as pr
         pr._is_supervised_gateway_process = lambda: True
         pr._systemd_run_user_scope_available = lambda: True
         pr._build_systemd_scope_argv = lambda argv, unit_suffix: argv
@@ -104,7 +104,7 @@ def test_restart_safe_job_output_and_exit_outlive_the_gateway(tmp_path):
     session_id = json.loads(out.stdout.strip().splitlines()[-1])
     adopter = textwrap.dedent(f"""
         import json
-        from tools.process_registry import ProcessRegistry
+        from terminal_backends.process_registry import ProcessRegistry
         registry = ProcessRegistry()
         assert registry.recover_from_checkpoint() == 1
         print(json.dumps(registry.wait({session_id!r}, timeout=30)))

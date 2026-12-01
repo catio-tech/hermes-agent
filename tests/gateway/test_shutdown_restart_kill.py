@@ -13,11 +13,11 @@ from tests.gateway.restart_test_helpers import make_restart_runner
 
 @pytest.fixture
 def sweep_sources(monkeypatch):
-    import tools.process_registry as pr
+    import terminal_backends.process_registry as pr
     sources: list = []
     monkeypatch.setattr(pr.process_registry, "kill_all", lambda task_id=None, **kw: sources.append(kw["source"]) or 0)
     monkeypatch.setattr("cron.scheduler.mark_running_jobs_interrupted", lambda *a, **k: [])
-    monkeypatch.setattr("tools.async_delegation.interrupt_all", lambda *a, **k: 0)
+    monkeypatch.setattr("agent.subagents.background.interrupt_all", lambda *a, **k: 0)
     monkeypatch.setattr("tools.terminal_tool_lifecycle.cleanup_all_environments", lambda: None)
     monkeypatch.setattr("tools.browser_session_lifecycle.cleanup_all_browsers", lambda: None)
     return sources
@@ -32,7 +32,7 @@ def test_sweep_source_follows_restart(sweep_sources, restart, source):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("restart", [True, False])
 async def test_stop_arms_the_restart_handoff_only_on_restart(monkeypatch, sweep_sources, restart):
-    import tools.process_registry as pr
+    import terminal_backends.process_registry as pr
     registry = pr.ProcessRegistry()
     monkeypatch.setattr(pr, "process_registry", registry)
     monkeypatch.setattr(registry, "kill_all", lambda task_id=None, **kw: sweep_sources.append(kw["source"]) or 0)
@@ -47,7 +47,7 @@ async def test_planned_stop_during_a_pending_restart_is_a_final_stop(monkeypatch
     """``hermes gateway stop`` lands in the restart's after-turn wait: no successor will start, so the
     stop kills everything, and the restart task's later stop(restart=True) cannot re-arm the handoff."""
     import signal
-    import tools.process_registry as pr
+    import terminal_backends.process_registry as pr
     from gateway.run_bootstrap import _start_gateway_make_shutdown_signal_handler
     registry = pr.ProcessRegistry()
     monkeypatch.setattr(pr, "process_registry", registry)
