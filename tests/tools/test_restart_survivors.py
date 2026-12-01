@@ -26,6 +26,8 @@ def gateway_registry(tmp_path, monkeypatch):
     from terminal_backends import process_registry as pr
     monkeypatch.setattr(pr, "_checkpoint_path", lambda: tmp_path / "processes.json")
     monkeypatch.setattr(pr, "_is_supervised_gateway_process", lambda: True)
+    from terminal_backends import process_registry_ownership as own
+    monkeypatch.setattr(own, "_is_supervised_gateway_process", lambda: True)  # _owns_job reads its own binding
     monkeypatch.setattr(pr, "_systemd_run_user_scope_available", lambda: True)
     monkeypatch.setattr(pr, "_build_systemd_scope_argv", lambda argv, unit_suffix: argv)
     monkeypatch.setattr(pr, "_stop_systemd_unit", lambda unit: True)
@@ -91,6 +93,8 @@ def test_restart_safe_job_output_and_exit_outlive_the_gateway(tmp_path):
         import json, os
         import terminal_backends.process_registry as pr
         pr._is_supervised_gateway_process = lambda: True
+        import terminal_backends.process_registry_ownership as own
+        own._is_supervised_gateway_process = lambda: True  # _owns_job reads its own import binding
         pr._systemd_run_user_scope_available = lambda: True
         pr._build_systemd_scope_argv = lambda argv, unit_suffix: argv
         session = pr.process_registry.spawn_local({command!r}, cwd={str(tmp_path)!r})
