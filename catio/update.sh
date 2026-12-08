@@ -18,4 +18,15 @@ done
 [ "$FAIL" = 0 ] || { echo "py_compile FAILED — resolve before pushing/continuing"; exit 1; }
 echo "== rebuilding env"
 bash scripts/install.sh
-echo "== done. If this host runs a gateway, restart it now (hermes gateway restart or systemctl --user)."
+echo "== scheduling detached gateway reload (tree changed; running gateway holds stale modules)"
+# A tree change under a running gateway makes the next plugin reconcile fail with ImportError
+# and drops Slack for every profile (2026-12-08 outage). The helper sleeps 20s so the caller's
+# report lands first. Backstop: gateway-health-watchdog.timer reloads on code_sha drift.
+if [ -x "$HOME/.hermes/scripts/hermes-fork-update-restart.sh" ]; then
+  systemd-run --user --collect --unit="hermes-fork-update-reload-$(date +%s)" \
+    "$HOME/.hermes/scripts/hermes-fork-update-restart.sh" || \
+    echo "WARN: could not schedule reload; gateway-health-watchdog will reload within ~15 min"
+else
+  echo "WARN: restart helper missing; reload the gateway manually"
+fi
+echo "== done."
