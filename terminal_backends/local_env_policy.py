@@ -3,11 +3,15 @@ names are Hermes-managed credentials. The env *builders* applying it (``_make_ru
 ``_sanitize_subprocess_env``, ``hermes_subprocess_env``) live in ``terminal_backends.local``."""
 
 import functools
+import logging
 import os
 import re
+import sys
 from typing import Any, Iterable, Optional
 
 from gateway.bridged_env import BRIDGED_ENV_MARKER_PREFIX
+
+logger = logging.getLogger(__name__)
 
 # Prefix a caller uses in ``extra_env`` to force a blocklisted var through.
 _HERMES_PROVIDER_ENV_FORCE_PREFIX = "_HERMES_FORCE_"
@@ -371,9 +375,13 @@ _ACTIVE_VENV_MARKER_VARS = ("VIRTUAL_ENV", "CONDA_PREFIX", "PYTHONHOME")
 # ``hermes update`` compares to tell it runs inside a job), INVOCATION_ID/JOURNAL_STREAM (systemd
 # sets them for every process of the unit, and the gateway-child dispatch reads them there), and the
 # launch markers HERMES_SUPERVISED_CHILD / HERMES_S6_SUPERVISED_CHILD (profile pinning, s6 redirect).
+# HERMES_SERVE_HEADLESS is the headless ``hermes serve`` process's own mode flag: inherited by a
+# descendant shell or restarted gateway, it disables the gateway's Webapp SPA (#158262).
 _SUPERVISED_PROCESS_IDENTITY_VARS = (
     "HERMES_LAUNCHD_LABEL", "HERMES_GATEWAY_EXTERNAL_SUPERVISOR", "NOTIFY_SOCKET", "WATCHDOG_USEC", "WATCHDOG_PID",
+    "HERMES_SERVE_HEADLESS",
 )
+_SUPERVISED_PROCESS_IDENTITY_FOLDED = frozenset(k.upper() for k in _SUPERVISED_PROCESS_IDENTITY_VARS)
 # The supervisor markers are also profile pins: a CLI under them skips the sticky active_profile
 # (``hermes_cli.main._under_gateway_supervisor``, #74872), and HERMES_GATEWAY_EXTERNAL_SUPERVISOR is an
 # --external-supervisor gateway's ONLY one. A child that loses a marker keeps the pin under a name the
@@ -394,8 +402,8 @@ def strip_supervised_process_identity(env: dict) -> dict:
     """Drop :data:`_SUPERVISED_PROCESS_IDENTITY_VARS` from a child env, in place; returns *env*.
     The profile pin they carried survives (:func:`carry_gateway_profile_pin`)."""
     carry_gateway_profile_pin(env)
-    for name in _SUPERVISED_PROCESS_IDENTITY_VARS:
-        env.pop(name, None)
+    for key in [k for k in env if k.upper() in _SUPERVISED_PROCESS_IDENTITY_FOLDED]:
+        del env[key]
     return env
 
 
@@ -634,14 +642,29 @@ def strip_profile_gate_env(env: dict) -> dict:
 
 
 def _plugin_terminal_env_strip_keys() -> frozenset:
-    """Credential env keys owned by plugin-registered terminal backends (Tier-1:
-    stripped from every spawned subprocess). Computed at call time because plugins
-    register after import; fail-soft to empty."""
+    """Credential env keys owned by plugin-registered terminal backends or declared by provider
+    profiles (``secret_env_vars``) (Tier-1: stripped from every spawned subprocess). Computed at
+    call time because plugins register after import; fail-soft to empty."""
     try:
         from agent.terminal_env_registry import plugin_strip_env_keys
 
-        return plugin_strip_env_keys()
+        return plugin_strip_env_keys() | _provider_profile_secret_env()
     except Exception:
+        return _provider_profile_secret_env()
+
+
+def _provider_profile_secret_env() -> frozenset:
+    """``secret_env_vars`` declared by the provider profiles registered so far (Tier 1). Read from
+    the live registry only: a scrub never triggers provider discovery. Fail-soft to empty."""
+    providers_mod = sys.modules.get("providers")
+    if providers_mod is None:
+        return frozenset()
+    try:
+        profiles = (providers_mod.list_providers() if providers_mod._discovered
+                    else list(providers_mod._REGISTRY.values()))
+        return frozenset(str(name) for p in profiles for name in (getattr(p, "secret_env_vars", ()) or ()) if name)
+    except Exception:
+        logger.warning("Could not read provider-declared secret_env_vars", exc_info=True)
         return frozenset()
 
 

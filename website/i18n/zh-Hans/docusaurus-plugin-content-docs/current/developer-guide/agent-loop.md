@@ -182,7 +182,7 @@ for each tool_call in response.tool_calls:
 agent 通过 `IterationBudget` 追踪迭代次数：
 
 - 默认：500 次迭代（可通过 `agent.max_turns` 配置）
-- 每个 agent 拥有独立预算。子 agent 获得独立预算，上限为 `delegation.max_iterations`（默认 50）——父 agent 与子 agent 的总迭代次数可超过父 agent 的上限
+- 每个 agent 拥有独立预算。子 agent 获得独立预算，来自 `delegation.max_iterations`，与 `agent.max_turns` 使用同一个 `resolve_turn_limit` 解析（默认不限；正整数为上限）——父 agent 与子 agent 的总迭代次数可超过父 agent 的上限
 - 达到 100% 时，agent 停止并返回已完成工作的摘要
 
 ### 回退模型
@@ -228,7 +228,7 @@ agent 通过 `IterationBudget` 追踪迭代次数：
 | `agent/context_compressor.py` | 默认引擎——有损摘要算法 |
 | `agent/prompt_caching.py` | Anthropic prompt 缓存标记和缓存指标 |
 | `agent/auxiliary_client.py` | 用于辅助任务的辅助 LLM 客户端（视觉、摘要） |
-| `model_tools.py` | 工具 schema 集合，`handle_function_call()` 分发 |
+| `tools/schemas.py`, `tools/calls.py` | 工具 schema 集合，`handle_function_call()` 分发 |
 
 ## 相关文档
 
