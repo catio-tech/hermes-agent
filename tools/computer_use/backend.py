@@ -8,9 +8,15 @@ from __future__ import annotations
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, TypedDict
 
 from agent.provider_base import ProviderBase
+
+
+# Exact capture note for a local macOS window that yielded no pixels and no elements (no probe ran).
+MAC_EMPTY_CAPTURE_HINT = ("macOS returned no pixels or elements for this window; CuaDriver may be missing Accessibility "
+                          "or Screen Recording permission. Check CuaDriver under System Settings > Privacy & Security "
+                          "> Accessibility and Screen Recording, then run `hermes computer-use doctor`")
 
 
 @dataclass
@@ -84,12 +90,27 @@ class ActionResult:
     code: Optional[str] = None       # refusal code, e.g. "background_unavailable", "desktop_scope_disabled"
 
 
+class InputTarget(TypedDict):
+    app: str | None
+    pid: int | None
+    window_id: int | None
+
+
 class ComputerUseBackend(ABC):
     """Lifecycle: `start()` before first use, `stop()` at shutdown. Pointer/keyboard actions
     take ``delivery_mode`` (background (default) | foreground) and ``bring_to_front``;
     ``button`` is left | right | middle; ``modifiers`` a list of key names. ``element`` args
     are 1-based SOM indices from a prior capture. `direction` is up | down | left | right and
     `amount` is wheel ticks; `keys` is a combo such as 'cmd+s', 'ctrl+alt+t', 'return'."""
+
+    # The screen-lease fence for the input action in flight (set by the dispatcher for that call only); backends
+    # call it after any device read or focus change they make before input.
+    input_fence: Optional[Callable[[], None]] = None
+
+    def input_target(self) -> InputTarget:
+        """The application and window that will receive input after capture or focus."""
+        target = getattr(self, "_last_target", None) or {}
+        return {"app": getattr(self, "_last_app", None), "pid": target.get("pid"), "window_id": target.get("window_id")}
 
     @abstractmethod
     def start(self) -> None: ...

@@ -26,8 +26,11 @@ for word, and a test fails the build if the two drift apart.
   `dashboard/manifest.json` (web dashboard). If the plugin lives in a monorepo,
   point `subdir` at its directory. The
   [plugin developer guide](./index.md) covers the layout.
-- **Public surfaces only.** Extend Hermes through hooks, middleware, the
-  `ctx.register_*` APIs, provider plugins and the
+- **Use public APIs.** For a new Python entry, use the [Python SDK](./sdk-guide.md),
+  run `hermes plugins manifest PATH` locally and commit the result. Check with
+  `hermes plugins validate PATH --require-sdk`. Import Hermes code only through
+  `hermes_sdk` and its public submodules. Existing native entries retain
+  their compatibility path. Desktop components use the
   [Desktop plugin SDK](../desktop-plugin-sdk.md). Never patch Hermes
   code or Desktop markup at runtime. If the hook you need is missing, see
   [Asking for a hook](#asking-for-a-hook).
@@ -173,8 +176,9 @@ the same file. The README at the pinned commit renders there by default, and
    `config_schema` secrets are read with `agent.secret_scope.get_secret(NAME)`,
    which honours the active agent (a bare `os.environ` read can pick up another
    agent's key under multiplexing). A subscription sign-in (Codex / ChatGPT
-   today) is used only through `credentialed_provider_request` with
-   `requires_auth`, so Hermes attaches the token and the plugin never holds it. An
+   or Nous Portal) is used only through `credentialed_provider_request` with
+   `requires_auth`: Hermes attaches the token itself, never hands the plugin its
+   auth objects, and redacts that token from what the response echoes back. An
    OAuth client for a third-party API (the user's own Google Cloud client, for
    example) is declared under `oauth:` in `plugin.yaml`, signed in with
    `hermes auth add <plugin>:<id>` and used through the same helper; Hermes
