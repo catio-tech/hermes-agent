@@ -27,9 +27,9 @@ from .hooks import Hook, lower
 from .invocation import CommandContext, HookContext, ToolCall
 from .models import ModelFacts
 from .plugin import Plugin
-from .projection import thaw
+from .projection import Json, thaw
 from .services import (
-    Backends, Completion, CronService, HostSettings, HttpService, Image,
+    Backends, ClientInfo, ClientPresence, Completion, CronService, CuratedMemory, HostSettings, HttpService, Image,
     McpService, MediaKind, MediaService, PostedMessage, ProcessRole, Profiles,
     SessionOrigin, SessionReader, SkillInfo, ToolsService,
     NavigationDecision,
@@ -39,13 +39,16 @@ from .services import (
     Services,
     SessionService,
     SetupContext,
+    _json_object,
 )
 from .tools import Tool, ToolError
 
 if TYPE_CHECKING:
+    from .platform import PlatformSettings
     from .services import PluginInventory
 
 __all__ = [
+    "FakeEvents",
     "FakeLlm",
     "FakeOAuth",
     "FakePolicy",
@@ -113,6 +116,7 @@ class FakeSettings(_Guarded):
         initial: Mapping[str, object] | None = None,
         *,
         provider_settings: Mapping[tuple[str, str, str], object] | None = None,
+        platforms: Mapping[str, PlatformSettings] | None = None,
     ) -> None:
         super().__init__()
         self._values: dict[str, object] = {}
@@ -121,8 +125,17 @@ class FakeSettings(_Guarded):
         self._providers: dict[tuple[str, str, str], object] = deepcopy(
             dict(provider_settings or {})
         )
+        self._platforms = dict(platforms or {})
+
+    def platform(self, name: str) -> PlatformSettings:
+        """Return the settings you supplied. Raises `ValueError` for a platform you did not supply."""
+        self._check()
+        if name not in self._platforms:
+            raise ValueError(f"This plugin has not registered a platform named {name!r}")
+        return self._platforms[name]
 
     def get(self, key: str, default: object = None) -> object:
+        """Return a copy of the stored value, or `default`."""
         self._check()
         node: object = self._values
         for part in _segments(key):
@@ -132,6 +145,7 @@ class FakeSettings(_Guarded):
         return deepcopy(node)
 
     def set(self, key: str, value: object) -> None:
+        """Store a copy of the value under a dotted key."""
         self._check()
         parts = _segments(key)
         node = self._values
@@ -146,6 +160,7 @@ class FakeSettings(_Guarded):
     def provider(
         self, family: str, name: str, key: str, default: object = None
     ) -> object:
+        """Return a configured provider setting, or `default`. Raises `ValueError` for a provider you did not supply."""
         self._check()
         if family not in ("image_gen", "video_gen", "tts", "transcription") or key not in ("api", "key_env", "model"):
             raise ValueError("Expected a public media setting: api, key_env or model")
@@ -180,21 +195,33 @@ class FakeSecrets(_Guarded):
         self._declared = None if declared is None else frozenset(declared)
 
     def get(self, name: str) -> str | None:
+        """Return the value. Raises `ValueError` for a name missing from `declared`, when supplied."""
         self._check()
         if self._declared is not None and name not in self._declared:
             raise ValueError(f"Secret not declared: {name}")
         return self._values.get(name)
 
     def set(self, name: str, value: str) -> None:
+        """Store a value. Raises `ValueError` for reserved or undeclared names."""
         self._check()
         if not isinstance(value, str):
             raise TypeError("A secret value must be a string")
+        self._require_writable(name)
+        self._values[name] = value
+
+    def delete(self, name: str) -> None:
+        """Remove a value if present. Raises `ValueError` for reserved or undeclared names."""
+        self._check()
+        self._require_writable(name)
+        self._values.pop(name, None)
+
+    def _require_writable(self, name: str) -> None:
         if not isinstance(name, str) or name.strip().upper() in _BLOCKED_SECRET_ENV_VARS:
             raise ValueError(f"{name!r} is a reserved Hermes/runtime environment variable")
         self.get(name)
-        self._values[name] = value
 
     def location(self) -> str:
+        """Return the configured label."""
         self._check()
         return self._location
 
@@ -215,32 +242,102 @@ class FakeState(_Guarded):
         return key
 
     def get(self, key: str, default: object = None) -> object:
+        """Return a copy of the stored value, or `default`."""
         self._check()
         self._key(key)
         return thaw(self._values[key]) if key in self._values else default
 
     def set(self, key: str, value: object) -> None:
+        """Store a copy of a JSON value."""
         self._check()
         self._values[self._key(key)] = thaw(value)
 
     def delete(self, key: str) -> None:
+        """Remove the key if present."""
         self._check()
         self._values.pop(self._key(key), None)
+
+
+class _FakeFacts:
+    """Answers `SessionService` with what the test set on its `FakeSession`."""
+
+    def __init__(self, session: FakeSession) -> None:
+        self._session = session
+
+    def _read(self) -> FakeSession:
+        self._session._check()
+        return self._session
+
+    def source(self) -> str:
+        return self._read().source
+
+    def platform(self) -> str:
+        return self._read().platform
+
+    def fork_origin(self) -> str:
+        return self._read().fork_origin
+
+    def turn_origin(self) -> str | None:
+        return self._read().turn_origin
+
+    def turn_client(self) -> ClientInfo | None:
+        return self._read().turn_client
+
+    def viewers(self) -> tuple[ClientPresence, ...]:
+        return tuple(self._read().viewers)
+
+    def webhook_delivery_platforms(self) -> tuple[str, ...] | None:
+        platforms = self._read().webhook_delivery_platforms
+        return None if platforms is None else tuple(platforms)
+
+    def in_delegated_child(self, include_subprocesses: bool) -> bool:
+        del include_subprocesses
+        return self._read().delegated_child
+
+    def kanban_task_id(self) -> str | None:
+        return self._read().kanban_task_id
 
 
 class FakeSession(_Guarded):
     """A local conversation with a transcript of posts, edits and injected turns."""
 
-    def __init__(self, session_id: str = "", *, cwd: str | Path = "", surface: str = "test",
-                 key: str = "", origin: SessionOrigin | None = None) -> None:
+    def __init__(
+        self,
+        session_id: str = "",
+        *,
+        cwd: str | Path = "",
+        surface: str = "test",
+        key: str = "",
+        origin: SessionOrigin | None = None,
+        source: str = "",
+        platform: str = "",
+        fork_origin: str = "",
+        turn_origin: str | None = None,
+        turn_client: ClientInfo | None = None,
+        viewers: Sequence[ClientPresence] = (),
+        webhook_delivery_platforms: Sequence[str] | None = None,
+        delegated_child: bool = False,
+        kanban_task_id: str | None = None,
+    ) -> None:
         super().__init__()
         self.session_id = session_id
         self.cwd = str(cwd)
         self.surface = surface
         self.key = key
         self.origin = origin
+        self.source = source
+        self.platform = platform or (origin.platform if origin is not None else "")
+        self.fork_origin = fork_origin
+        self.turn_origin = turn_origin
+        self.turn_client = turn_client
+        self.viewers = viewers
+        self.webhook_delivery_platforms = webhook_delivery_platforms
+        self.delegated_child = delegated_child
+        self.kanban_task_id = kanban_task_id
         self.posts: dict[str, str] = {}
+        """Posted messages by ID, with edits applied."""
         self.injected: list[str] = []
+        """Text of every injected turn, oldest first."""
 
     def _edit(self, message_id: str, text: str) -> PostedMessage:
         self._check()
@@ -274,9 +371,57 @@ class FakeSession(_Guarded):
         self._check()
 
     def to_session_service(self) -> SessionService:
+        """Return a `SessionService` that records into this fake."""
         self._check()
         return SessionService(self.session_id, self._cwd, self._surface, self._cron,
-                              self._identity, self._post, self._ask, self._inject)
+                              self._identity, self._post, self._ask, self._inject, _FakeFacts(self))
+
+
+class FakeEvents(_Guarded):
+    """In-memory ``EventService`` recording every broadcast."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.emitted: list[tuple[str, dict[str, Json]]] = []
+        """Event names, without the plugin prefix, and payloads, oldest first."""
+
+    def emit(self, event: str, payload: Mapping[str, object] | None = None) -> bool:
+        """Record a copy of the event. Raises `ValueError` for an event name Hermes refuses."""
+        self._check()
+        if not isinstance(event, str) or len(event) > 128 or not re.fullmatch(r"[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*", event):
+            raise ValueError(f"invalid plugin event {event!r}")
+        self.emitted.append((event, _json_object(payload)))
+        return True
+
+
+# The host's rules for naming a proxy, repeated here because this module runs without Hermes installed.
+_PROXY_HOST = re.compile(r"[\w.-]+|[0-9a-f:.]+(%[\w.-]+)?")
+_BARE_PROXY = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*)://(\[[^\]]*\]|[^:/@?#\[\]]*)(?::([0-9]{1,5}))?/*")
+
+
+def _proxy_origin(proxy: str) -> str | None:
+    """`scheme://host[:port]` of *proxy*, or None when no part of it can be told from a credential."""
+    try:
+        parsed = urlsplit(proxy)
+        host, port = parsed.hostname or "", parsed.port
+    except ValueError:
+        return None
+    # An `@` outside the authority means a password with an unencoded `/`, `?` or `#` ended it early.
+    if (parsed.scheme in ("", "file") or proxy.count("@") != parsed.netloc.count("@")
+            or not _PROXY_HOST.fullmatch(host)):
+        return None
+    host = f"[{host}]" if ":" in host else host
+    return f"{parsed.scheme}://{host}" + ("" if port is None else f":{port}")
+
+
+def _hidden_proxy(proxy: str) -> str | None:
+    """How to name a *proxy* that holds more than its origin; None when it is only an origin, or empty."""
+    full = proxy if "://" in proxy else f"http://{proxy}"
+    if bare := _BARE_PROXY.fullmatch(full):
+        origin = f"{bare[1].lower()}://{bare[2].lower()}" + (f":{int(bare[3])}" if bare[3] else "")
+        if _proxy_origin(full) == origin:
+            return None
+    return (_proxy_origin(proxy) or "<unparseable URL redacted>") if proxy else None
 
 
 class FakeRedaction(_Guarded):
@@ -293,6 +438,7 @@ class FakeRedaction(_Guarded):
         self._registered = tuple(item for item in registered if item)
 
     def redact(self, text: str) -> str:
+        """Replace every configured value with `[REDACTED]`."""
         self._check()
         output = text
         for token in (*self._secrets, *self._registered):
@@ -300,11 +446,47 @@ class FakeRedaction(_Guarded):
         return output
 
     def redact_registered(self, text: str) -> str:
+        """Replace only the `registered` values with `[REDACTED]`."""
         self._check()
         output = text
         for token in self._registered:
             output = output.replace(token, "[REDACTED]")
         return output
+
+    def redact_value(self, value: object) -> Json:
+        """`redact` applied to every string and key. Key names are not judged."""
+        def sweep(node: Json) -> Json:
+            if isinstance(node, str):
+                return self.redact(node)
+            if isinstance(node, dict):
+                masked = {key: self.redact(key) for key in node}
+                taken = {key for key, safe in masked.items() if safe == key}  # an unchanged key keeps its name
+                output: dict[str, Json] = {}
+                for key, item in node.items():
+                    name, count = masked[key], 1
+                    while name != key and name in taken:
+                        count += 1
+                        name = f"{masked[key]} ({count})"
+                    taken.add(name)
+                    output[name] = sweep(item)
+                return output
+            return [sweep(item) for item in node] if isinstance(node, list) else node
+
+        self._check()
+        return sweep(thaw(value))
+
+    def proxy_error(self, exc: BaseException | str, *urls: str, proxy: str | None = None) -> str:
+        """`redact` applied to the error text, or the host's own answer for a `proxy` with a secret.
+
+        No proxy environment is read and `urls` are not searched for a proxy.
+        """
+        del urls
+        self._check()
+        if proxy is not None:
+            shown = _hidden_proxy(str(proxy))
+            if shown is not None:
+                return f"{'ProxyError' if isinstance(exc, str) else type(exc).__name__} via {shown}"
+        return self.redact(str(exc) or type(exc).__name__)
 
 
 class FakePolicy(_Guarded):
@@ -318,6 +500,7 @@ class FakePolicy(_Guarded):
         denied_reads: set[str] | frozenset[str] = frozenset(),
         denied_writes: set[str] | frozenset[str] = frozenset(),
         blocked_hosts: set[str] | frozenset[str] = frozenset(),
+        connected_platforms: Sequence[str] = (),
     ) -> None:
         super().__init__()
         self._version = version
@@ -325,12 +508,15 @@ class FakePolicy(_Guarded):
         self._denied_reads = frozenset(denied_reads)
         self._denied_writes = frozenset(denied_writes)
         self._blocked_hosts = frozenset(blocked_hosts)
+        self._connected = tuple(sorted(connected_platforms))
 
     def version(self) -> str:
+        """Return the configured version."""
         self._check()
         return self._version
 
     def is_managed(self, key: str) -> bool:
+        """Whether the key overlaps a configured `managed` key."""
         self._check()
         return any(
             key == pin or key.startswith(pin + ".") or pin.startswith(key + ".")
@@ -338,16 +524,19 @@ class FakePolicy(_Guarded):
         )
 
     def check_read(self, path: str | Path) -> str | None:
+        """Return a refusal for a path in `denied_reads`, else `None`."""
         self._check()
         target = str(path)
         return f"Read denied: {target}" if target in self._denied_reads else None
 
     def check_write(self, path: str | Path) -> str | None:
+        """Return a refusal for a path in `denied_writes`, else `None`."""
         self._check()
         target = str(path)
         return f"Write denied: {target}" if target in self._denied_writes else None
 
     def check_navigation(self, url: str) -> NavigationDecision:
+        """Refuse a URL whose host is in `blocked_hosts`."""
         self._check()
         host = urlsplit(url).hostname
         if host and host in self._blocked_hosts:
@@ -361,14 +550,27 @@ class FakePolicy(_Guarded):
         return {"url": url, "error": None, "host": host, "rule": None, "source": None}
 
     def check_fetch(self, url: str) -> str | None:
+        """Return a refusal for a blocked host or an invalid URL, else `None`."""
         try:
             return self.check_navigation(url)["error"]
         except ValueError:
             return "Blocked: invalid URL"
 
     def cache_path(self, path: str) -> str:
+        """Return the path unchanged."""
         self._check()
         return path
+
+    def protected_paths(self, home: str | Path | None = None) -> tuple[str, ...]:
+        """The configured `denied_writes`, sorted, whatever the home."""
+        del home
+        self._check()
+        return tuple(sorted(self._denied_writes))
+
+    def connected_platforms(self) -> tuple[str, ...]:
+        """The configured platforms, sorted."""
+        self._check()
+        return self._connected
 
 
 class FakeLlm(_Guarded):
@@ -386,6 +588,7 @@ class FakeLlm(_Guarded):
         self._structured = structured
         self._default_reply = default_reply
         self.calls: list[dict[str, object]] = []
+        """Every model call, oldest first."""
 
     @staticmethod
     def _supplied(**options: object) -> dict[str, object]:
@@ -403,6 +606,7 @@ class FakeLlm(_Guarded):
         temperature: float | None = None,
         timeout: float | None = None,
     ) -> str:
+        """Record the call and return the stubbed reply."""
         self._check()
         record = deepcopy({"messages": list(messages), **self._supplied(
             images=images, max_tokens=max_tokens, task=task, purpose=purpose,
@@ -422,6 +626,7 @@ class FakeLlm(_Guarded):
         temperature: float | None = None,
         timeout: float | None = None,
     ) -> str:
+        """Async form of `complete`."""
         return self.complete(
             messages, images=images, max_tokens=max_tokens, task=task, purpose=purpose,
             temperature=temperature, timeout=timeout,
@@ -440,6 +645,7 @@ class FakeLlm(_Guarded):
         temperature: float | None = None,
         timeout: float | None = None,
     ) -> Completion:
+        """Record the call and return the stubbed completion. Raises `RuntimeError` without one."""
         self._check()
         record = deepcopy({"instructions": instructions, "inputs": list(inputs), **self._supplied(
             schema=schema, system=system, max_tokens=max_tokens, task=task, purpose=purpose,
@@ -463,6 +669,7 @@ class FakeLlm(_Guarded):
         temperature: float | None = None,
         timeout: float | None = None,
     ) -> Completion:
+        """Async form of `structured`."""
         return self.structured(
             instructions, inputs, schema=schema, system=system, max_tokens=max_tokens, task=task, purpose=purpose,
             temperature=temperature, timeout=timeout,
@@ -482,8 +689,10 @@ class FakeOAuth(_Guarded):
         self._statuses: dict[str, OAuthStatus] = dict(statuses or {})
         self._responder = responder
         self.requests: list[dict[str, object]] = []
+        """Every OAuth request, oldest first."""
 
     def status(self, client: str) -> OAuthStatus:
+        """Return the configured status for this client."""
         self._check()
         return self._statuses.get(
             client, OAuthStatus(client=client, state="signed_out")
@@ -500,6 +709,7 @@ class FakeOAuth(_Guarded):
         headers: Mapping[str, str] | None = None,
         timeout: float = 30.0,
     ) -> OAuthResponse:
+        """Record the request and return the stubbed response. Raises `OAuthError` without one."""
         self._check()
         record: dict[str, object] = {
             "client": client,
@@ -523,14 +733,18 @@ class FakeOAuth(_Guarded):
         *,
         open_browser: bool = True,
         timeout: float | None = None,
+        redirect_uri: str | None = None,
+        scopes: Sequence[str] | None = None,
     ) -> OAuthStatus:
+        """Mark the client signed in, with any requested scopes, without opening a browser."""
         self._check()
-        del open_browser, timeout
-        granted = OAuthStatus(client=client, state="signed_in")
+        del open_browser, timeout, redirect_uri
+        granted = OAuthStatus(client=client, state="signed_in", scopes=tuple(scopes or ()))
         self._statuses[client] = granted
         return granted
 
     def sign_out(self, client: str) -> bool:
+        """Mark the client signed out. `False` when it already was."""
         self._check()
         current = self._statuses.get(client)
         if current is None or current.state == "signed_out":
@@ -547,10 +761,12 @@ class _Offline:
     """No network, scheduler, provider or tool access unless a test supplies that port."""
 
     request = call = _offline
-    list = transcript = usage = search = delete = _offline
-    providers = models = efforts = known = route = account_usage = _offline
+    list = transcript = usage = search = delete = lineage = last_messages = _offline
+    providers = models = efforts = known = route = account_usage = normalize_provider = service_tier = _offline
     selected = select = section = config = update_config = _offline
     create = update = pause = resume = remove = _offline
+    ensure_named = preview_next_run = delivery_platforms = _offline
+    agent_scheduling_allowed = property(_offline)
     get = _offline
 
 
@@ -590,6 +806,7 @@ class FakeServices:
         media: MediaService | None = None,
         inventory: Callable[[], PluginInventory] = _offline,
         skills: tuple[SkillInfo, ...] = (),
+        curated_memory: Mapping[CuratedMemory, str] | None = None,
     ) -> None:
         self._disposed = False
         self._tempdir = TemporaryDirectory(prefix="hermes-sdk-test-")
@@ -611,6 +828,8 @@ class FakeServices:
         self.redaction = redaction if redaction is not None else FakeRedaction()
         self.policy = policy if policy is not None else FakePolicy()
         self.oauth = oauth if oauth is not None else FakeOAuth()
+        self.events = FakeEvents()
+        self._memory = dict(curated_memory or {})
         for member in (
             self.settings,
             self.secrets,
@@ -620,6 +839,7 @@ class FakeServices:
             self.redaction,
             self.policy,
             self.oauth,
+            self.events,
         ):
             member._bind_guard(self._check)
 
@@ -644,9 +864,17 @@ class FakeServices:
             self._check()
             return Profiles((profile,), profile)
 
+        def get_cli_prefix() -> str:
+            self._check()
+            return "hermes" if profile == "default" else f"hermes -p {profile}"
+
         def get_process_role() -> ProcessRole:
             self._check()
             return process_role
+
+        def get_memory(target: CuratedMemory) -> str:
+            self._check()
+            return self._memory.get(target, "")
 
         def get_skills() -> tuple[SkillInfo, ...]:
             self._check()
@@ -662,7 +890,9 @@ class FakeServices:
             tools=guard(tools), cron=guard(cron),
             _profiles=get_profiles, _process_role=get_process_role,
             mcp=guard(mcp), host_settings=guard(host_settings), _skills=get_skills,
-            state=self.state,
+            state=self.state, events=self.events,
+            _legacy_directory=lambda: self.legacy_data_dir, _curated_memory=get_memory,
+            _cli_prefix=get_cli_prefix,
         )
 
     def _check(self) -> None:
@@ -682,6 +912,12 @@ class FakeServices:
         """
         self._check()
         return self._data_dir
+
+    @property
+    def legacy_data_dir(self) -> Path:
+        """Temporary stand-in for the plugin's `ctx.state` directory, removed on ``dispose()``. Not created."""
+        self._check()
+        return self._root / "legacy-data"
 
     @property
     def profile_home(self) -> Path:
@@ -824,6 +1060,7 @@ class TestHost:
         self._closing = False
         self._disposed = False
         self.echoed: list[str] = []
+        """Lines that CLI handlers printed with `echo`."""
 
     def _spawn(self, coro: Coroutine[object, object, object], name: str | None) -> None:
         if self._closing or self._disposed:
@@ -900,6 +1137,8 @@ class TestHost:
         arguments: Mapping[str, object] | None = None,
         *,
         task_id: str | None = None,
+        conversation_id: str | None = None,
+        user_task: str | None = None,
     ) -> object:
         """Pass already decoded inputs to `Tool.parse` and return the handler's value.
 
@@ -911,6 +1150,8 @@ class TestHost:
         call = ToolCall(
             self._session.session_id,
             task_id=task_id,
+            conversation_id=conversation_id,
+            user_task=user_task,
             _services=self._bound,
             _session=self._session,
         )

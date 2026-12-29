@@ -13,6 +13,14 @@ plugin lands in the host log instead of corrupting the wire.
 
 from __future__ import annotations
 
+# Spawned as a bare ``sys.executable -P -m``: in a PM install that interpreter carries no dependencies
+# until hermes_bootstrap selects the committed environment, so it must be the first import.
+try:
+    import hermes_bootstrap
+except ModuleNotFoundError as exc:
+    if exc.name != "hermes_bootstrap" and not "hermes_bootstrap".startswith(f"{exc.name}."):
+        raise
+
 import asyncio
 import contextvars
 import functools
@@ -35,6 +43,7 @@ if TYPE_CHECKING:
     from cron.execution_identity import CronExecution
     from hermes_cli.plugin_events import PluginInventory, SubagentEvent
     from hermes_cli.plugin_sdk.services import ModelHost
+    from hermes_sdk import Services
 
 from hermes_cli.middleware import SdkMiddleware
 from hermes_cli.plugin_sdk import (declared_computer_use, declared_engine, legacy_entry, memory_registration,
@@ -44,6 +53,8 @@ from hermes_cli.plugin_host_wire import (
     declared_member, declared_return, decode, describe_signature, encode, is_async_callable, restore, restore_arguments,
     serving_request,
 )
+from hermes_cli.plugin_sdk.delivery import on_event_delivered
+from hermes_cli.plugins_manifest import PluginManifest
 from hermes_cli.skill_catalog.provider import SkillCatalogProvider
 from hermes_cli.skill_catalog.validation import CatalogError
 
@@ -154,6 +165,12 @@ class RemotePluginContext:
             if self._runtime.loads.get(self._plugin_key) == self._load:
                 self._runtime.unload_callbacks.setdefault(self._plugin_key, []).append(callback)
 
+    def on_released(self, callback: Callable[[], Any]) -> None:
+        """Run *callback* once this load is unloaded and Hermes holds none of its objects any more."""
+        with self._runtime._lock:
+            if self._runtime.loads.get(self._plugin_key) == self._load:
+                self._runtime.release_callbacks.setdefault(self._plugin_key, []).append(callback)
+
     def current_cron_execution(self) -> CronExecution | None:
         from cron.execution_identity import CronExecution
         return restore(self._runtime.ctx_call(self._plugin_key, self._load, "current_cron_execution"), CronExecution)
@@ -172,6 +189,12 @@ class RemotePluginContext:
             callback(restore(event, SubagentEvent))
 
         self._runtime.ctx_call(self._plugin_key, self._load, "register_subagent_observer", receive)
+
+    def request_approval(self, action: str, reason: str, *, rule_key: str = "") -> bool:
+        # Hermes cannot see this host's event loop, so the check on it runs here.
+        from hermes_cli.plugin_choices import refuses_event_loop
+        return not refuses_event_loop("request_approval") and self._runtime.ctx_call(
+            self._plugin_key, self._load, "request_approval", action, reason, rule_key=rule_key) is True
 
     def cron_delivery_platforms(self, job_id: Optional[str] = None) -> Optional[tuple[str, ...]]:
         result = self._runtime.ctx_call(self._plugin_key, self._load, "cron_delivery_platforms", job_id)
@@ -215,7 +238,7 @@ class _ApiRevision:
 
 @dataclass
 class _ApiCache:
-    # A validation can finish after its caller timed out. Only a request promotes it.
+    # A validation can finish after its caller timed out. Only a request or the committed remount promotes it.
     lock: threading.Lock = field(default_factory=threading.Lock)
     active: Optional[_ApiRevision] = None
     previous: Optional[_ApiRevision] = None
@@ -228,15 +251,23 @@ def _take_api_modules(params: dict) -> dict:
     return {name: sys.modules.pop(name) for name in names if name in sys.modules}
 
 
+def _on_disk(params: dict, revision: str) -> bool:
+    from hermes_cli.plugins_revision import source_digest
+    return source_digest(params["dashboard_dir"]) == revision
+
+
 class HostRuntime:
     """Reference tables, the asyncio loop for async plugin code, and the request handler."""
 
     def __init__(self, reader, writer):
         self.refs: dict[int, Any] = {}
-        self.owners: dict[int, str] = {}
+        self.owners: dict[int, tuple[str, Optional[int]]] = {}  # ref -> (plugin_key, load) that handed it out
         self._ids = itertools.count(1)
         self._lock = threading.Lock()
         self.unload_callbacks: dict[str, list[Callable[[], Any]]] = {}
+        self.release_callbacks: dict[str, list[Callable[[], Any]]] = {}
+        # Unloaded loads Hermes still holds an object of, with what ends them once it lets go of the last one.
+        self.retired: dict[tuple[str, Optional[int]], list[Callable[[], Any]]] = {}
         self.modules: dict[str, str] = {}
         self.loads: dict[str, Optional[int]] = {}  # plugin_key -> its current load, as Hermes numbered it
         self.abandoned_loads: set[tuple[str, Optional[int]]] = set()  # loads Hermes stopped waiting for
@@ -253,28 +284,28 @@ class HostRuntime:
                                on_close=lambda _reason: self.stopped.set())
 
     # -- references -----------------------------------------------------------------------------
-    def _remember(self, plugin_key: str, value: Any) -> int:
+    def _remember(self, owner: tuple[str, Optional[int]], value: Any) -> int:
         with self._lock:
             ref = next(self._ids)
             self.refs[ref] = value
-            self.owners[ref] = plugin_key
+            self.owners[ref] = owner
         return ref
 
-    def ref_for(self, plugin_key: str, value: Any, *, allow_objects: bool) -> Optional[dict]:
+    def ref_for(self, owner: tuple[str, Optional[int]], value: Any, *, allow_objects: bool) -> Optional[dict]:
         if isinstance(value, type):
             return None
         if isinstance(value, SdkMiddleware):
-            return {"__callable__": self._remember(plugin_key, value.apply), "sdk_middleware": value.kind}
+            return {"__callable__": self._remember(owner, value.apply), "sdk_middleware": value.kind}
         if callable(value) and not (allow_objects and _is_provider_object(value)):
-            return {"__callable__": self._remember(plugin_key, value), "async": is_async_callable(value),
+            return {"__callable__": self._remember(owner, value), "async": is_async_callable(value),
                     "sig": describe_signature(value), "name": getattr(value, "__name__", "callback"),
                     "qualname": getattr(value, "__qualname__", None),
                     "module": getattr(value, "__module__", None)}
         if allow_objects and _is_provider_object(value):
-            return self._describe_object(plugin_key, value)
+            return self._describe_object(owner, value)
         return None
 
-    def _describe_object(self, plugin_key: str, obj: Any) -> dict:
+    def _describe_object(self, owner: tuple[str, Optional[int]], obj: Any) -> dict:
         """Method table + attribute plan for a provider object; every method runs here, in the host."""
         methods: dict[str, Any] = {}
         instance = sorted(k for k in vars(obj) if not k.startswith("_")) if hasattr(obj, "__dict__") else []
@@ -293,8 +324,8 @@ class HostRuntime:
                 # Class-level defaults too: an engine that sets ``context_length`` only later in
                 # ``update_model()`` must not read as the base-class default forever in Hermes.
                 live.append(name)
-        return {"__object__": self._remember(plugin_key, obj), "methods": methods, "live": live,
-                "type": type(obj).__name__}
+        return {"__object__": self._remember(owner, obj), "methods": methods, "live": live,
+                "type": type(obj).__name__, "owner": owner}
 
     def resolve_from_parent(self, ref: dict) -> Any:
         if "__handle__" in ref:
@@ -304,7 +335,7 @@ class HostRuntime:
 
     # -- outgoing ---------------------------------------------------------------------------------
     def _send_call(self, method: str, plugin_key: str, payload: dict[str, Any], *, allow_objects: bool) -> Any:
-        refs = functools.partial(self.ref_for, plugin_key, allow_objects=allow_objects)
+        refs = functools.partial(self.ref_for, (plugin_key, payload.get("load")), allow_objects=allow_objects)
         payload = {**payload, "plugin": plugin_key,
                    "args": encode(list(payload.pop("args", ())), refs),
                    "kwargs": encode(dict(payload.pop("kwargs", {})), refs)}
@@ -333,7 +364,7 @@ class HostRuntime:
                 return None
             if is_async_callable(value):
                 raise TypeError("Expected a synchronous receiver")
-            refs.append(self._remember(plugin_key, value))
+            refs.append(self._remember((plugin_key, load), value))
             return {"__callable__": refs[-1]}
 
         try:
@@ -354,6 +385,10 @@ class HostRuntime:
         return self.channel.call("session_event", {"plugin": plugin, "load": load, "plugin_id": plugin_id,
                                                    "session_id": session_id, "event": event, "payload": payload})
 
+    def interrupted(self) -> bool:
+        """``hermes_sdk.providers.interrupted``: the interrupt of the Hermes thread this request serves."""
+        return serving_request() is not None and self.channel.call("interrupted", {}) is True
+
     def spawn(self, coro: Any, *, name: Optional[str] = None) -> Any:
         if not inspect.iscoroutine(coro):
             raise TypeError("spawn_task() requires a coroutine object")
@@ -365,7 +400,7 @@ class HostRuntime:
         if handler is None:
             raise ValueError(f"unknown plugin host request {method!r}")
         ref = params.get("ref")
-        plugin = str(params.get("plugin_key") or "") if ref is None else self.owners.get(int(ref), "")
+        plugin = str(params.get("plugin_key") or "") if ref is None else self._owner(ref)[0]
         token = _EXECUTING_PLUGIN.set((plugin, params["load"] if "load" in params else self.loads.get(plugin)))
         try:
             return handler(self, params)
@@ -379,11 +414,14 @@ class HostRuntime:
             return asyncio.run_coroutine_threadsafe(_on_behalf_of(result, serving_request()), self.loop).result()
         return result
 
-    def _encode_result(self, plugin_key: str, value: Any) -> Any:
+    def _owner(self, ref: Any) -> tuple[str, Optional[int]]:
+        return self.owners.get(int(ref), ("", None))
+
+    def _encode_result(self, owner: tuple[str, Optional[int]], value: Any) -> Any:
         def refs(obj: Any) -> Optional[dict]:
             if _provider_base(obj) is not None:  # e.g. the engine ``clone_for_agent`` returns
-                return self._describe_object(plugin_key, obj)
-            return self.ref_for(plugin_key, obj, allow_objects=False)
+                return self._describe_object(owner, obj)
+            return self.ref_for(owner, obj, allow_objects=False)
 
         return encode(value, refs)
 
@@ -474,12 +512,12 @@ class HostRuntime:
         ctx = _CapturingContext(self, plugin_key, params, capture, base, captured,
                                 forward=bool(params.get("forward")))
         if capture == "register_context_engine" and (engine := declared_engine(module, ctx)) is not None:
-            return self._describe_object(plugin_key, engine)
+            return self._describe_object((plugin_key, params.get("load")), engine)
         if capture == "register_computer_use_provider" and (driver := declared_computer_use(module, ctx)) is not None:
-            return self._describe_object(plugin_key, driver)
+            return self._describe_object((plugin_key, params.get("load")), driver)
         if capture == "register_memory_provider" and (collect := memory_registration(module)) is not None:
             collect(ctx)
-            return self._describe_object(plugin_key, captured[0])
+            return self._describe_object((plugin_key, params.get("load")), captured[0])
         register = registration(module)
         if callable(register):
             try:
@@ -498,7 +536,7 @@ class HostRuntime:
                         continue
         if not captured:
             return None
-        return self._describe_object(plugin_key, captured[0])
+        return self._describe_object((plugin_key, params.get("load")), captured[0])
 
     def op_profile_call(self, params: dict[str, Any]) -> Any:
         """Run one overridden method (or callable field) of a model-provider profile, loading the
@@ -510,8 +548,10 @@ class HostRuntime:
         with self._profile_lock:
             profiles = self.profiles.get(key)
             if profiles is None:
+                # Hermes' identity for the loaded package: the files may have changed since.
+                manifest = PluginManifest(**identity) if (identity := params.get("manifest")) else None
                 captured = capture_profiles(*key, read_secret=self._profile_secret,
-                                            host=_RelayedModelHost(self._profile_fact))
+                                            host=_RelayedModelHost(self._profile_fact), manifest=manifest)
                 profiles = self.profiles[key] = {p.name: p for p in captured}
         # Bind secret reader and model host AFTER capture_profiles so factories cannot capture caller secrets.
         self._profile_readers[request] = self._host_callable_proxy({"__callable__": params["secret_reader"]})
@@ -554,8 +594,9 @@ class HostRuntime:
                 return active.app
             candidate = cache.candidate
             if not candidate or candidate.revision != revision:
-                if not strict and cache.previous and cache.previous.revision == revision:
-                    return cache.previous.app
+                if (not strict and cache.previous and cache.previous.revision == revision
+                        and not _on_disk(params, revision)):
+                    return cache.previous.app  # a delayed request; a rollback to that code is mounted afresh
                 try:
                     candidate = self._stage_asgi_app(params, revision)
                 except Exception:
@@ -569,6 +610,8 @@ class HostRuntime:
                 _take_api_modules(params)
                 sys.modules.update(candidate.modules)
                 cache.previous, cache.active, cache.candidate = active, candidate, None
+                if active:
+                    active.app.state.dashboard.retired = True
             return candidate.app
 
     def _stage_asgi_app(self, params: dict, revision: str) -> _ApiRevision:
@@ -593,15 +636,18 @@ class HostRuntime:
         sys.modules[module_name] = module
         spec.loader.exec_module(module)
         from hermes_cli.plugin_events import dashboard_router
-        router = dashboard_router(module, str(params["plugin"]))
+        dashboard = _RelayedDashboard(self, params)
+        router = dashboard_router(module, str(params["plugin"]), dashboard)
         app = FastAPI()
+        app.state.dashboard = dashboard
         app.include_router(router)
         return app
 
     def op_asgi_load(self, params: dict[str, Any]) -> Any:
         """Load the plugin's dashboard API at ``revision`` now, raising when it does not import: the
-        dashboard asks before it reports an update as live. A failure leaves the loaded app serving."""
-        self._asgi_app(params, strict=True)
+        dashboard asks before it reports an update as live. A failure leaves the loaded app serving.
+        ``promote``: the dashboard committed to ``revision``, so it replaces the active app now."""
+        self._asgi_app(params, strict=not params.get("promote"))
         return encode(True)
 
     def op_asgi(self, params: dict[str, Any]) -> Any:
@@ -628,13 +674,15 @@ class HostRuntime:
         if fn is None:
             raise LookupError(f"plugin host callable {ref} was released")
         args, kwargs = self._decode_args(params)
-        return self._encode_result(self.owners.get(ref, ""), self._run(fn(*args, **kwargs)))
+        if params.get("report_delivery"):
+            on_event_delivered.set(functools.partial(self.channel.notify, "event_delivered"))
+        return self._encode_result(self._owner(ref), self._run(fn(*args, **kwargs)))
 
     def op_obj_invoke(self, params: dict[str, Any]) -> Any:
         ref = int(params["ref"])
         obj = self.refs.get(ref)
         if obj is None:
-            raise LookupError(f"plugin host object {ref} was released")
+            raise LookupError(_RELEASED.format(ref))
         method = str(params["method"])
         if method.startswith("_"):
             raise AttributeError(method)
@@ -653,7 +701,7 @@ class HostRuntime:
                 if base is TerminalEnvironmentProvider:
                     from terminal_backends.plugin import leave_plugin_host
                     value = leave_plugin_host(value)
-            return self._encode_result(self.owners.get(ref, ""), value)
+            return self._encode_result(self._owner(ref), value)
         finally:
             if catalog:
                 _catalog_calls.release()
@@ -662,17 +710,44 @@ class HostRuntime:
         obj = self.refs.get(int(params["ref"]))
         name = str(params["name"])
         if obj is None:
-            raise LookupError(f"plugin host object {params['ref']} was released")
+            raise LookupError(_RELEASED.format(params["ref"]))
         if name.startswith("_") or not hasattr(obj, name):
             return {"__missing__": name}
-        return self._encode_result(self.owners.get(int(params["ref"]), ""), getattr(obj, name))
+        return self._encode_result(self._owner(params["ref"]), getattr(obj, name))
 
-    def op_release(self, params: dict[str, Any]) -> None:
-        """Drop objects whose Hermes-side proxies were garbage-collected."""
+    def op_release(self, params: dict[str, Any]) -> list[tuple[str, Optional[int]]]:
+        """Drop objects whose Hermes-side proxies were garbage-collected; the unloaded loads that ended with them.
+        One Hermes only let go of stays until its load is unloaded: an owner without a load marks it."""
         with self._lock:
-            for ref in params.get("refs") or ():
-                self.refs.pop(int(ref), None)
-                self.owners.pop(int(ref), None)
+            for ref, collected in params.get("refs") or ():
+                owner = self.owners.pop(ref, None)
+                if collected or owner in self.retired:
+                    self.refs.pop(ref, None)
+                elif owner is not None:
+                    self.owners[ref] = (owner[0], None)
+        return self._end_released_loads()
+
+    def op_drop_stopped(self, _params: dict[str, Any]) -> list[tuple[str, Optional[int]]]:
+        """A plugin that did not come back after its unload is disabled or removed: only a sandbox, whose command
+        may still run, and a chat transport, which is about to be disconnected, stay usable."""
+        with self._lock:
+            for ref, owner in list(self.owners.items()):
+                if owner in self.retired and owner[0] not in self.loads and (
+                        (base := _provider_base(self.refs[ref])) is None
+                        or base.__name__ not in {"HostSandbox", "PlatformAdapter"}):
+                    del self.refs[ref], self.owners[ref]
+        return self._end_released_loads()
+
+    def _end_released_loads(self) -> list[tuple[str, Optional[int]]]:
+        """End each unloaded load Hermes holds no object of any more: from here its services refuse."""
+        with self._lock:
+            held = {owner for ref, owner in self.owners.items()
+                    if owner in self.retired and _outlives_unload(self.refs[ref])}
+            ended = {owner: self.retired.pop(owner) for owner in list(self.retired) if owner not in held}
+        for callbacks in ended.values():
+            for callback in callbacks:
+                callback()
+        return list(ended)
 
     def op_config_schema(self, params: dict[str, Any]) -> Any:
         """A memory provider's ``config_schema.py`` ``CONFIG_SCHEMA`` (user code: it runs here)."""
@@ -700,12 +775,17 @@ class HostRuntime:
             except Exception as exc:
                 errors.append(f"{type(exc).__name__}: {exc}")
         with self._lock:
-            for ref in [r for r, owner in self.owners.items() if owner == plugin_key]:
+            # An object, and the services it was handed, stay until Hermes drops its proxy (``op_release``): a
+            # command finishes through its sandbox, a chat stays connected. Nothing holds a callable.
+            for ref in [r for r, owner in self.owners.items()
+                        if owner[0] == plugin_key and (owner[1] is None or not _outlives_unload(self.refs[r]))]:
                 self.refs.pop(ref, None)
                 self.owners.pop(ref, None)
             # A load without a current entry counts as abandoned anyway.
-            self.loads.pop(plugin_key, None)
+            load = self.loads.pop(plugin_key, None)
+            self.retired[plugin_key, load] = self.release_callbacks.pop(plugin_key, [])
             self.abandoned_loads = {entry for entry in self.abandoned_loads if entry[0] != plugin_key}
+        held = (plugin_key, load) not in self._end_released_loads()
         module_name = self.modules.pop(plugin_key, "")
         if module_name:
             from hermes_cli.plugins_loader import release_package
@@ -714,7 +794,7 @@ class HostRuntime:
             for path, (_, module) in list(self.instance_modules.items()):
                 if module.__name__ == module_name:
                     self.instance_modules.pop(path, None)
-        return {"errors": errors}
+        return {"errors": errors, "held": held}
 
     def op_shutdown(self, _params: dict[str, Any]) -> None:
         for plugin_key in list(self.unload_callbacks):
@@ -729,7 +809,8 @@ _HANDLERS: dict[str, Callable[[HostRuntime, dict[str, Any]], Any]] = {
     "invoke": HostRuntime.op_invoke,
     "obj_invoke": HostRuntime.op_obj_invoke, "obj_getattr": HostRuntime.op_obj_getattr,
     "obj_setattr": HostRuntime.op_obj_setattr, "unload": HostRuntime.op_unload,
-    "release": HostRuntime.op_release, "config_schema": HostRuntime.op_config_schema,
+    "release": HostRuntime.op_release, "drop_stopped": HostRuntime.op_drop_stopped,
+    "config_schema": HostRuntime.op_config_schema,
     "shutdown": HostRuntime.op_shutdown,
 }
 
@@ -787,6 +868,16 @@ def _provider_base(value: Any) -> Optional[type]:
     return next((base for base in loaded_host_bases() if isinstance(value, base)), None)
 
 
+_RELEASED = "plugin host object {} was released: its plugin was disabled, removed or replaced"
+
+
+def _outlives_unload(value: Any) -> bool:
+    """Whether Hermes may still use *value* once its plugin unloaded. Not these two: a table keeps them after a
+    disable, which would go on answering ``@prefix:`` references."""
+    base = _provider_base(value)
+    return base is not None and base.__name__ not in {"ContextReferenceProvider", "SecretSource"}
+
+
 def _is_provider_object(value: Any) -> bool:
     """A plugin-defined instance (provider/engine), as opposed to a function or bound method."""
     return not isinstance(value, (types.FunctionType, types.MethodType, types.BuiltinFunctionType,
@@ -824,7 +915,7 @@ def _take_protocol_streams():
 
 
 def capture_profiles(path: str, module_name: str, *, read_secret: Callable[[str], str | None] = lambda name: None,
-                     host: ModelHost | None = None) -> list[Any]:
+                     host: ModelHost | None = None, manifest: PluginManifest | None = None) -> list[Any]:
     """Import a model-provider plugin and return the profiles it passes to ``register_provider``."""
     import providers
     providers.list_providers()  # bundled + known profiles register before the capture window
@@ -834,10 +925,41 @@ def capture_profiles(path: str, module_name: str, *, read_secret: Callable[[str]
     providers_mod.register_provider = captured.append
     try:
         module = _import_plugin({"path": path, "module_name": module_name, "name": Path(path).name})
-        publish_profiles(module, captured.append, read_secret=read_secret, host=host)
+        publish_profiles(module, captured.append, read_secret=read_secret, host=host, manifest=manifest)
     finally:
         providers_mod.register_provider = original  # type: ignore[assignment]
     return captured
+
+
+class _RelayedDashboard:
+    """A dashboard router's own ``Services`` and platforms, resolved by Hermes for this host's profile. The
+    plugin need not be loaded here (``plugin_sdk.dashboard.HostedDashboards``). One per mounted revision of the
+    API: work a replaced revision left running gets no services, not even ones it captured."""
+
+    def __init__(self, runtime: HostRuntime, params: dict[str, Any]) -> None:
+        self._runtime = runtime
+        self._route = {"plugin": str(params["plugin"]), "dashboard_dir": str(params["dashboard_dir"])}
+        self._bound: Optional[tuple[str, Services]] = None
+        self.retired = False
+
+    def _ask(self, op: str, **params: Any) -> Any:
+        from hermes_cli.plugin_sdk.adapters import DISPOSED_ERROR
+        if self.retired:
+            raise RuntimeError(DISPOSED_ERROR)
+        return self._runtime.channel.call("dashboard", {**self._route, **params, "op": op})
+
+    def services(self) -> Services:
+        from hermes_cli.plugin_sdk.services import bind_services
+        info = self._ask("services")
+        bound = self._bound
+        if bound is None or bound[0] != info["plugin_key"]:
+            ctx = RemotePluginContext(self._runtime, info["plugin_key"], info)
+            bound = info["plugin_key"], bind_services(ctx, is_disposed=lambda: self.retired)
+            self._bound = bound
+        return bound[1]
+
+    def reconcile_platforms(self, *, wait: bool) -> None:
+        self._ask("reconcile_platforms", wait=wait)
 
 
 class _RelayedModelHost:
@@ -848,6 +970,9 @@ class _RelayedModelHost:
 
     def login_dir(self) -> Path:
         return Path(self._fact("login_dir")())
+
+    def cli_prefix(self) -> str:
+        return str(self._fact("cli_prefix")())
 
     def owner_setting(self, key: str) -> tuple[object, ...]:
         return tuple(self._fact("owner_setting")(key))
@@ -902,7 +1027,6 @@ def extract_profiles_main(path: str, module_name: str) -> int:
     import json
     reader, writer = _take_protocol_streams()
     del reader
-    import hermes_bootstrap
     try:
         payload = {"profiles": [_extraction_entry(p) for p in capture_profiles(path, module_name)]}
     except Exception as exc:
@@ -921,7 +1045,6 @@ def _leave_interrupt_to_hermes(_signum: int, _frame: Optional[types.FrameType]) 
 def main() -> int:
     signal.signal(signal.SIGINT, _leave_interrupt_to_hermes)
     reader, writer = _take_protocol_streams()
-    import hermes_bootstrap
     from agent.ssl_verify import install_truststore
     install_truststore()
     from hermes_logging import DisplayNameFormatter
@@ -931,6 +1054,8 @@ def main() -> int:
     runtime = HostRuntime(reader, writer)
     from hermes_cli import plugin_events
     plugin_events._session_event_forwarder = runtime.session_event
+    from hermes_sdk import providers as sdk_providers
+    sdk_providers._remote_interrupt = runtime.interrupted
     runtime.channel.start()
     runtime.stopped.wait()
     runtime.channel.close("host shutdown")

@@ -13,12 +13,14 @@ class _Invocation:
 
     @property
     def services(self) -> Services:
+        """The serving profile's services. Raises `RuntimeError` when none are bound."""
         if self._services is None:
             raise RuntimeError("No profile services bound to this invocation")
         return self._services
 
     @property
     def session(self) -> SessionService:
+        """The chat behind this call. Raises `RuntimeError` when there is none."""
         if self._session is None:
             raise RuntimeError("No session bound to this invocation")
         return self._session
@@ -29,10 +31,14 @@ class ToolCall(_Invocation):
     """The calling chat and its optional task. A task can change within one chat.
 
     Outside a chat the session ID is empty. Without a task, `task_id` is `None`.
+    `conversation_id` stays the same when compression moves a chat to a new session ID.
+    `user_task` is the user's request the agent is working on. Each is `None` when the caller gave none.
     """
 
     session_id: str
     task_id: str | None = None
+    conversation_id: str | None = field(default=None, kw_only=True)
+    user_task: str | None = field(default=None, kw_only=True)
     _interrupted: Callable[[], bool] = field(default=bool, repr=False, kw_only=True)
 
     @property

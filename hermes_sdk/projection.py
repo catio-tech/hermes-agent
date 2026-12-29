@@ -1,20 +1,22 @@
 """Allowlisted, detached native projections. Not a transport or redaction service."""
 
 from collections.abc import Iterable, Mapping
-from dataclasses import MISSING, dataclass, fields
+from dataclasses import MISSING, dataclass, field, fields
 from enum import Enum
 from functools import cache
 from inspect import get_annotations
 from ipaddress import IPv4Address, IPv6Address, ip_address
 from math import isfinite
 from types import MappingProxyType, UnionType
-from typing import Literal, NewType, TypeAlias, TypeGuard, Union, get_args, get_origin, is_typeddict
+from typing import Final, Literal, NewType, TypeAlias, TypeGuard, Union, get_args, get_origin, is_typeddict
 from urllib.parse import urlsplit
 
 Json: TypeAlias = (
     bool | int | float | str | None | list["Json"] | dict[str, "Json"]
 )
+"""A JSON value in plain Python containers."""
 Arguments: TypeAlias = dict[str, Json]
+"""A JSON object, such as a tool's arguments."""
 
 
 InputJson: TypeAlias = (
@@ -27,10 +29,17 @@ InputJson: TypeAlias = (
     | tuple["InputJson", ...]
     | Mapping[str, "InputJson"]
 )
+"""A JSON value a plugin may return. Also accepts tuples and read-only mappings."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Event:
+    """Base of hook events other than `ModelOutput`.
+
+    `present` names the fields the host supplied, so an omitted field differs from a null one.
+    `empty_ids` names the ID fields that arrived as empty strings and read as `None`.
+    """
+
     # Distinguish an omitted field from an explicitly null/empty field.
     present: frozenset[str] = frozenset()
     empty_ids: frozenset[str] = frozenset()
@@ -48,16 +57,22 @@ def _sequence(value: object) -> TypeGuard[list[object] | tuple[object, ...]]:
 
 
 class UnrepresentableValue(ValueError):
-    """An optional edit cannot represent this native value on the hook wire."""
+    """This value is too deeply nested or too large for a hook event or a plugin's answer."""
+
+
+MAX_VALUES: Final = 1_000_000
+"""Values one event or answer may hold. Bounds a small value whose shared children expand without end."""
+MAX_DEPTH: Final = 64
+"""Levels of nesting one field may hold. Also stops a value that contains itself."""
 
 
 @dataclass(slots=True)
 class _Copy:
-    remaining: int = 32_768
+    remaining: int = field(default_factory=lambda: MAX_VALUES)
 
     def detach(self, value: object, depth: int = 0) -> Json:
         self.remaining -= 1
-        if depth > 64 or self.remaining < 0:
+        if depth > MAX_DEPTH or self.remaining < 0:
             raise UnrepresentableValue("hook payload exceeds nesting or size limit")
         if isinstance(value, str):
             return str.__str__(value)
@@ -70,7 +85,7 @@ class _Copy:
                     raise TypeError("expected a JSON string key")
                 plain = str.__str__(key)
                 if plain in data:
-                    raise ValueError(f"duplicate JSON string key: {plain!r}")
+                    raise ValueError("duplicate JSON string key")
                 data[plain] = self.detach(item, depth + 1)
             return data
         if _sequence(value):
