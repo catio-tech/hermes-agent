@@ -1681,6 +1681,11 @@ class GatewaySessionCommandsMixin:
         import uuid as _uuid
         from datetime import datetime as _dt
 
+        from persistence.conversation.sessions import NewSession, SessionLineageKind
+        from session_rules.recovery import without_projected_orphans
+
+        if (store := self.persistence) is None:
+            return self._session_db_unavailable_reply()
         source = event.source
         target_source = source  # same-thread rule: the linked thread IS this thread
         current_entry = await self.async_session_store.get_or_create_session(source)
@@ -1701,39 +1706,38 @@ class GatewaySessionCommandsMixin:
         if not copied:
             return t("gateway.branch.link_turn_incomplete")
         if not branch_title:
-            current_title = await self._session_db.get_session_title(target_id)
-            branch_title = await self._session_db.get_next_title_in_lineage(current_title or "branch")
+            current_title = await store.aio.sessions.get_title(target_id)
+            branch_title = await store.aio.sessions.next_title_in_lineage(current_title or "branch")
         dest_source = await self._branch_open_thread(target_source, branch_title)
         if dest_source is None:
             # No in-place fallback in link mode: this chat is not the session being branched, and
             # rebinding it onto another thread's clone would be surprising. Nothing was changed.
             return t("gateway.branch.link_thread_failed")
-        parent = await self._session_db.get_session(target_id)
-        origin_json = None
+        origin = None
         with contextlib.suppress(Exception):
-            origin_json = _json.dumps(dest_source.to_dict())
+            origin = _json.loads(_json.dumps(dest_source.to_dict()))
         new_session_id = f"{_dt.now().strftime('%Y%m%d_%H%M%S')}_{_uuid.uuid4().hex[:6]}"
         dest_key = self._session_key_for_source(dest_source)
         try:
-            await self._session_db.create_session(
-                session_id=new_session_id,
-                source=Platform.SLACK.value,
+            parent = await store.aio.sessions.get(target_id)
+            await store.aio.sessions.create(NewSession(
+                session_id=new_session_id, source=Platform.SLACK.value,
                 model=(self.config.get("model", {}) or {}).get("default") if isinstance(self.config, dict) else None,
-                model_config={"_branched_from": target_id, "_branched_from_message": link.message_ts},
-                parent_session_id=target_id, user_id=dest_source.user_id,
-                session_key=dest_key, chat_id=dest_source.chat_id, chat_type=dest_source.chat_type,
-                thread_id=dest_source.thread_id, origin_json=origin_json,
-                display_name=(parent or {}).get("display_name") or "slack",
-                system_prompt=(parent or {}).get("system_prompt") or None)
+                model_config={"_branched_from_message": link.message_ts},
+                parent_session_id=target_id, lineage_kind=SessionLineageKind.BRANCH,
+                user_id=dest_source.user_id, session_key=dest_key, chat_id=dest_source.chat_id,
+                chat_type=dest_source.chat_type, thread_id=dest_source.thread_id, origin=origin,
+                display_name=(parent.display_name if parent else None) or "slack",
+                system_prompt=(parent.system_prompt if parent else None) or None))
         except Exception as e:
             logger.error("Failed to create link branch session: %s", e, exc_info=True)
             return t("gateway.branch.create_failed", error=e)
         # Chunked transactions; best-effort — a failed copy still yields a usable (partial) branch.
         with contextlib.suppress(Exception):
-            await self._session_db.append_messages_batch(
-                new_session_id, [_branch_row(msg) for msg in copied], chunk_rows=500)
+            await store.aio.messages.append_batch(
+                new_session_id, [_branch_message(msg) for msg in without_projected_orphans(copied)], chunk_rows=500)
         with contextlib.suppress(Exception):
-            await self._session_db.set_session_title(new_session_id, branch_title)
+            await store.aio.sessions.set_title(new_session_id, branch_title)
         # Materialize the thread's own entry, then point IT at the clone; the target thread's key
         # is never touched, so the original conversation stays live where it is.
         await self.async_session_store.get_or_create_session(dest_source)

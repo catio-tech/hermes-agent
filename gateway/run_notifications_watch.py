@@ -8,6 +8,8 @@ the stop cancels it.
 """
 import logging
 
+from gateway.run_profile_home import completion_event_scope_or_refuse
+
 logger = logging.getLogger("gateway.run")
 
 
@@ -20,7 +22,10 @@ def refused_by_shutdown(runner) -> bool:
 async def run_watcher_with_ack(runner, watcher: dict) -> None:
     from terminal_backends.process_registry import process_registry
     session_id = watcher["session_id"]
-    async with runner._completion_event_scope(watcher):
+    scope = await completion_event_scope_or_refuse(runner, watcher, "process watcher")
+    if scope is None:
+        return  # nothing delivered: the checkpointed wake stays for a boot that serves the profile
+    async with scope:
         try:
             await runner._watch_process(watcher)
         except Exception:

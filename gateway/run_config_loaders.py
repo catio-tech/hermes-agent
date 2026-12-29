@@ -114,9 +114,9 @@ def _effective_allow_silence(platform_config, source: SessionSource) -> Optional
     """
     if platform_config is None:
         return None
-    from gateway.run import _channel_override_lookup_keys
+    from gateway.display_config import channel_lookup_keys
     overrides = platform_config.channel_overrides or {}
-    for key in _channel_override_lookup_keys(
+    for key in channel_lookup_keys(
             source.chat_id, thread_id=source.thread_id, parent_id=source.parent_chat_id):
         entry = overrides.get(key)
         if entry is not None:

@@ -18,7 +18,6 @@ from gateway.platforms.event import MessageEvent
 from gateway.session import SessionSource, SessionStore
 from gateway.slash_commands_branch_link import LinkCutoffUnresolved, find_link_cutoff
 from gateway.slash_commands_branch_thread import parse_branch_link_args, parse_slack_archive_link
-from hermes_state import AsyncSessionDB
 
 CHANNEL = "C0LINKED"
 THREAD = "1793000001.000100"
@@ -43,17 +42,23 @@ class _SlackAdapter:
 
 
 @pytest.fixture()
-def store(tmp_path, monkeypatch):
+def store(tmp_path):
     import hermes_state
 
-    monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", tmp_path / "state.db")
-    return SessionStore(sessions_dir=tmp_path, config=GatewayConfig())
+    store = SessionStore(sessions_dir=tmp_path, config=GatewayConfig())
+    store.reader = hermes_state.SessionDB()  # seeds and reads rows in the same (isolated) state.db
+    yield store
+    store.reader.close()
+    store.close_all_db_handles()
 
 
 def _runner(store, adapter):
     from gateway.run import GatewayRunner
 
-    runner = object.__new__(GatewayRunner)
+    class _Runner(GatewayRunner):
+        persistence = None  # the session store's storage interface handle, set below
+
+    runner = object.__new__(_Runner)
     runner.adapters = {Platform.SLACK: adapter} if adapter else {}
     runner._profile_adapters = {}
     runner.config = {}
@@ -65,7 +70,8 @@ def _runner(store, adapter):
     runner._update_prompt_pending = {}
     runner._agent_cache_lock = None
     runner.session_store = store
-    runner._session_db = AsyncSessionDB(store._db)
+    runner.persistence = store.persistence
+    runner._session_db = store.persistence
     runner._pending_skills_reload_notes = {}
     return runner
 
@@ -89,7 +95,7 @@ def _seed_three_turns(store, source):
         ("assistant", "third reply", 1793000102.0, None),
     ]
     for role, content, timestamp, pmid in rows:
-        store._db.append_message(entry.session_id, role=role, content=content,
+        store.reader.append_message(entry.session_id, role=role, content=content,
                                  timestamp=timestamp, platform_message_id=pmid)
     return entry
 
@@ -199,11 +205,11 @@ async def test_branch_link_cuts_at_linked_message_and_keeps_every_original(store
     # The new thread is bound to the clone, in the linked channel, with the thread's routing columns.
     clone_entry = store.get_or_create_session(_thread_source(thread=adapter.thread_id))
     assert clone_entry.session_id != target.session_id
-    row = store._db.get_session(clone_entry.session_id)
+    row = store.reader.get_session(clone_entry.session_id)
     assert (row["parent_session_id"], row["chat_id"], row["thread_id"], row["chat_type"]) == (
         target.session_id, CHANNEL, adapter.thread_id, "group")
     # Copied transcript is the prefix at the linked message, not the full history.
-    assert [m["content"] for m in store._db.get_messages(clone_entry.session_id)] == [
+    assert [m["content"] for m in store.reader.get_messages(clone_entry.session_id)] == [
         "first ask", "first reply", "second ask", "second reply"]
     config = json.loads(row["model_config"])
     assert config["_branched_from"] == target.session_id
@@ -217,7 +223,7 @@ async def test_branch_link_uses_lineage_title_when_none_given(store):
     runner = _runner(store, _SlackAdapter())
     await runner._handle_branch_command(
         MessageEvent(text=f"/branch --at {_link()}", source=_thread_source()))
-    assert runner._session_db is not None  # sanity: the flow completed without raising
+    assert runner.persistence is not None  # sanity: the flow completed without raising
 
 
 @pytest.mark.asyncio
@@ -251,7 +257,7 @@ async def test_branch_link_dm_follows_the_same_thread_rule(store):
     dm_thread = SessionSource(platform=Platform.SLACK, chat_id="D0DM", chat_type="dm",
                               thread_id="1793000555.000555", user_id="U1", scope_id=WORKSPACE)
     dm_entry = store.get_or_create_session(dm_thread)
-    store._db.append_message(dm_entry.session_id, role="user", content="dm secret",
+    store.reader.append_message(dm_entry.session_id, role="user", content="dm secret",
                              timestamp=1793000011.0, platform_message_id="1793000011.000000")
     dm_link = _link("1793000011.000000", channel="D0DM", thread="1793000555.000555")
     # A different thread of the same DM may not name it (uniform rule, no DM carve-out).
@@ -270,16 +276,16 @@ async def test_branch_link_dm_follows_the_same_thread_rule(store):
 async def test_branch_link_behind_history_and_incomplete_turn(store):
     source = _thread_source()
     entry = store.get_or_create_session(source)
-    store._db.append_message(entry.session_id, role="user", content="recent ask",
+    store.reader.append_message(entry.session_id, role="user", content="recent ask",
                              timestamp=1793000100.2, platform_message_id="1793000100.100000")
     runner = _runner(store, _SlackAdapter())
     reply = await runner._handle_branch_command(
         MessageEvent(text=f"/branch --at {_link('1792000000.000000')}", source=_thread_source()))
     assert reply == t("gateway.branch.link_behind_history")
     # First and only turn still in flight (ends on a tool row): nothing stable to copy.
-    store._db.append_message(entry.session_id, role="assistant", content="",
+    store.reader.append_message(entry.session_id, role="assistant", content="",
                              timestamp=1793000101.0, tool_calls=[{"id": "c1"}])
-    store._db.append_message(entry.session_id, role="tool", content="{}",
+    store.reader.append_message(entry.session_id, role="tool", content="{}",
                              timestamp=1793000101.5, tool_call_id="c1")
     reply = await runner._handle_branch_command(
         MessageEvent(text=f"/branch --at {_link('1793000100.100000')}", source=_thread_source()))
@@ -295,7 +301,7 @@ async def test_branch_link_thread_creation_failure_changes_nothing(store):
     assert reply == t("gateway.branch.link_thread_failed")
     assert store.get_or_create_session(_thread_source()).session_id == target.session_id
     # No clone row was created.
-    assert store._db.get_session(target.session_id)["parent_session_id"] is None
+    assert store.reader.get_session(target.session_id)["parent_session_id"] is None
 
 
 @pytest.mark.asyncio
@@ -338,7 +344,7 @@ async def test_branch_bare_link_without_at_is_pointed_at_the_flag(store):
     assert reply == t("gateway.branch.link_requires_at")
     # The original session is untouched and no clone row was created.
     assert store.get_or_create_session(_thread_source()).session_id == target.session_id
-    assert store._db.get_session(target.session_id)["parent_session_id"] is None
+    assert store.reader.get_session(target.session_id)["parent_session_id"] is None
 
 
 @pytest.mark.asyncio
@@ -353,7 +359,7 @@ async def test_branch_at_flag_flows_and_fails_loudly(store):
     assert adapter.calls == [(CHANNEL, "explicit path")]
     clone_entry = store.get_or_create_session(_thread_source(thread=adapter.thread_id))
     assert clone_entry.session_id != target.session_id
-    assert [m["content"] for m in store._db.get_messages(clone_entry.session_id)] == [
+    assert [m["content"] for m in store.reader.get_messages(clone_entry.session_id)] == [
         "first ask", "first reply", "second ask", "second reply"]
     assert "explicit path" in reply
     # --at with a non-Slack URL or nothing after it: unparsable, nothing created.
