@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from agent.context_compressor import is_user_originated_turn
+from agent.compaction.context_compressor import is_user_originated_turn
 
 # Bot replies carry no platform_message_id (only user rows do), so a linked assistant bubble is
 # matched by row timestamp. Both sides skew ~1s (a user row is written just AFTER the Slack event
